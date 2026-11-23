@@ -1,0 +1,28 @@
+---
+# Every ecosystem in this file follows the same core rules:
+#
+# - Security updates, where Dependabot offers them, take priority.
+#   Each one opens its own PR as soon as GitHub publishes an advisory,
+#   with no cooldown and no grouping.
+#   Only the default branch gets security updates.
+# - Dependabot withholds a version update until the release has been
+#   public for 7 days. The delay gives others time to notice
+#   a malicious release.
+# - Dependabot groups the version updates that pass the cooldown
+#   into one weekly PR for each ecosystem and target branch.
+
+version: 2
+
+updates:
+
+  # Keep the SHA-pinned actions in .github/workflows/ up to date.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns: ["*"]

@@ -1,0 +1,324 @@
+---
+name: Build and push container images
+
+# The triggers and image tags support these processes:
+#
+#   - Development: A push to the osg-jupyterhub branch builds the images
+#     and pushes them with the tags "latest" and "sha-<commit>",
+#     where <commit> is the full commit ID.
+#
+#   - Production: A push of a Git tag adds that tag to the images
+#     that CI pushed for the tagged commit, without rebuilding them.
+#     Use a version number that starts with "<major>.<minor>".
+
+on:
+  push:
+    branches:
+      - 'osg-jupyterhub'
+    tags:
+      - '[0-9]+.[0-9]+*'
+    paths:
+      - '.github/workflows/build.yml'
+      - 'osg/**'
+      - 'template/**'
+  pull_request:
+    branches:
+      - 'osg-jupyterhub'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Allow one run at a time per branch or Git tag, so that an older run
+# cannot replace the "latest" images that a newer run pushed. A new run
+# waits for the running one and replaces any run that is waiting.
+# A pull request pushes nothing, so a new run cancels the running one.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY_HOST: hub.osg-htc.org
+  REGISTRY_REPO: hub.osg-htc.org/osg-jupyterhub
+
+jobs:
+  check-generated:
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Checkout Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Regenerate the build contexts
+        run: python3 osg/make.py
+
+      - name: Check that the committed build contexts are up to date
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::osg/notebooks/ is out of date. Run osg/make.py and commit the result."
+            git status --short
+            git diff
+            exit 1
+          fi
+
+  # Determine the builds to run and the images to push.
+
+  params:
+    name: Set build parameters
+    runs-on: ubuntu-latest
+    outputs:
+      builds: ${{ steps.params.outputs.BUILDS }}
+      images-to-push: ${{ steps.params.outputs.IMAGES_TO_PUSH }}
+      images-to-release: ${{ steps.params.outputs.IMAGES_TO_RELEASE }}
+
+    steps:
+
+      - name: Checkout the build contexts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: osg/notebooks
+          persist-credentials: false
+
+      - name: Determine how to build and push the images
+        id: params
+        env:
+          IS_BRANCH: ${{ github.ref == 'refs/heads/osg-jupyterhub' }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          set -eu
+
+          # Each build context in osg/notebooks/ defines an image.
+
+          images=()
+          for dir in osg/notebooks/*/; do
+            images+=("$(basename "${dir}")")
+          done
+
+          # The osg-jupyterhub branch builds the images and pushes them.
+          # A Git tag releases the images that the branch pushed,
+          # without rebuilding them. Anything else only builds them.
+
+          images_to_build=()
+          images_to_push=()
+          images_to_release=()
+          if [ "${IS_TAG}" = true ]; then
+            images_to_release=("${images[@]}")
+          elif [ "${IS_BRANCH}" = true ]; then
+            images_to_build=("${images[@]}")
+            images_to_push=("${images[@]}")
+          else
+            images_to_build=("${images[@]}")
+          fi
+
+          # Build each image for each architecture in ARCHS,
+          # except where the image does not support the architecture.
+          # Each build gets its own runner.
+          #
+          # To also build for arm64, add it to ARCHS.
+
+          ARCHS=(amd64)
+
+          declare -A RUNNERS=([amd64]=ubuntu-latest [arm64]=ubuntu-24.04-arm)
+
+          builds=()
+          for image in "${images_to_build[@]}"; do
+            for arch in "${ARCHS[@]}"; do
+              case "${image}/${arch}" in
+                # RStudio Server has no stable release for arm64.
+                htc-datascience-notebook/arm64) continue ;;
+                # The CUDA variants of the base images support only amd64.
+                htc-pytorch-notebook/arm64 | htc-tensorflow-notebook/arm64) continue ;;
+              esac
+              builds+=("$(jq -cn \
+                --arg image "${image}" --arg arch "${arch}" --arg runner "${RUNNERS[${arch}]}" \
+                '{image: $image, arch: $arch, runner: $runner}')")
+            done
+          done
+
+          BUILDS="$(printf '%s\n' "${builds[@]}" | jq -cs .)"
+          IMAGES_TO_PUSH="$(jq -cn '$ARGS.positional' --args "${images_to_push[@]}")"
+          IMAGES_TO_RELEASE="$(jq -cn '$ARGS.positional' --args "${images_to_release[@]}")"
+
+          {
+            printf 'BUILDS=%s\n'            "${BUILDS}"
+            printf 'IMAGES_TO_PUSH=%s\n'    "${IMAGES_TO_PUSH}"
+            printf 'IMAGES_TO_RELEASE=%s\n' "${IMAGES_TO_RELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+  # Following
+  # https://docs.docker.com/build/ci/github-actions/multi-platform/#distribute-build-across-multiple-runners,
+  # build each multi-architecture image in two steps:
+  #
+  #   1. For each architecture, use a separate runner to build the image
+  #      and push it by digest, without tags.
+  #
+  #   2. In another job, create and push a manifest that combines
+  #      the images from the first step, and tag the manifest.
+  #
+  # The first step runs `docker buildx bake` with osg/docker-bake.hcl.
+  # Each image also gets its own runner. The datascience image alone
+  # takes ~15 GB, and GitHub documents its runners as having 14 GB
+  # of storage.
+
+  build-images:
+    name: Build ${{ matrix.image }} for ${{ matrix.arch }}
+    if: needs.params.outputs.builds != '[]'
+    needs: [check-generated, params]
+    strategy:
+      matrix:
+        include: ${{ fromJson(needs.params.outputs.builds) }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+
+      - name: Checkout Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ${{ env.REGISTRY_HOST }}
+        if: needs.params.outputs.images-to-push != '[]'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY_HOST }}
+          username: ${{ secrets.HUB_USERNAME }}
+          password: ${{ secrets.HUB_TOKEN }}
+
+      - name: Build and push image
+        id: bake
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: ./osg/docker-bake.hcl
+          vars: |
+            IMAGES_TO_BUILD=${{ matrix.image }}
+            IMAGES_TO_PUSH=${{ join(fromJson(needs.params.outputs.images-to-push), ',') }}
+            REGISTRY_REPO=${{ env.REGISTRY_REPO }}
+            PLATFORM=linux/${{ matrix.arch }}
+
+      - name: Export digest
+        if: needs.params.outputs.images-to-push != '[]'
+        env:
+          IMAGE: ${{ matrix.image }}
+          METADATA: ${{ steps.bake.outputs.metadata }}
+        run: |
+          set -eu
+
+          digest="$(jq -er --arg image "${IMAGE}" \
+            '.[$image]["containerimage.digest"]' <<< "${METADATA}")"
+          mkdir -p "${RUNNER_TEMP}/digests/${IMAGE}"
+          touch "${RUNNER_TEMP}/digests/${IMAGE}/${digest#sha256:}"
+
+      - name: Upload digest
+        if: needs.params.outputs.images-to-push != '[]'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/
+          overwrite: true # let a rerun of the workflow replace the artifact
+          if-no-files-found: error
+
+  create-manifests:
+    name: Create manifest for ${{ matrix.image }}
+    if: needs.params.outputs.images-to-push != '[]'
+    needs: [build-images, params]
+    strategy:
+      # Push the other images' manifests even if one job fails.
+      fail-fast: false
+      matrix:
+        image: ${{ fromJson(needs.params.outputs.images-to-push) }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Log in to ${{ env.REGISTRY_HOST }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY_HOST }}
+          username: ${{ secrets.HUB_USERNAME }}
+          password: ${{ secrets.HUB_TOKEN }}
+
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-${{ matrix.image }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Create and push manifest
+        working-directory: ${{ runner.temp }}/digests/${{ matrix.image }}
+        env:
+          IMAGE: ${{ env.REGISTRY_REPO }}/${{ matrix.image }}
+        run: |
+          set -euo pipefail
+
+          args=(-t "${IMAGE}:latest" -t "${IMAGE}:sha-${GITHUB_SHA}")
+          for digest in *; do
+            args+=("${IMAGE}@sha256:${digest}")
+          done
+
+          docker buildx imagetools create "${args[@]}"
+
+  # For a Git tag, add the tag to the images that create-manifests
+  # pushed for the tagged commit, instead of rebuilding them. A rebuild
+  # can install newer packages, so its images can differ from the ones
+  # already pushed.
+
+  release-images:
+    name: Release the images
+    if: needs.params.outputs.images-to-release != '[]'
+    needs: params
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Checkout Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to ${{ env.REGISTRY_HOST }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY_HOST }}
+          username: ${{ secrets.HUB_USERNAME }}
+          password: ${{ secrets.HUB_TOKEN }}
+
+      - name: Tag the images
+        env:
+          IMAGES: ${{ needs.params.outputs.images-to-release }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          commit="$(git rev-parse HEAD)"
+          mapfile -t images < <(jq -r '.[]' <<< "${IMAGES}")
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::${TAG} is not a valid image tag."
+            exit 1
+          fi
+
+          # Check every image before tagging any, so that a failed check
+          # does not leave a partial release.
+
+          failed=false
+          for image in "${images[@]}"; do
+            ref="${REGISTRY_REPO}/${image}:sha-${commit}"
+            if ! docker buildx imagetools inspect "${ref}" > /dev/null; then
+              echo "::error::Cannot find ${ref}."
+              failed=true
+            fi
+          done
+
+          if [ "${failed}" = true ]; then
+            exit 1
+          fi
+
+          for image in "${images[@]}"; do
+            docker buildx imagetools create -t "${REGISTRY_REPO}/${image}:${TAG}" \
+              "${REGISTRY_REPO}/${image}:sha-${commit}"
+          done
